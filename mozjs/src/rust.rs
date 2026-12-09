@@ -15,8 +15,8 @@ use std::ops::{ControlFlow, Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::str;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use self::wrappers2::{
     BuildStackString, CaptureCurrentStack, CreateRootedIdVector, CreateRootedObjectVector,
@@ -166,6 +166,21 @@ enum EngineState {
 
 static ENGINE_STATE: Mutex<EngineState> = Mutex::new(EngineState::Uninitialized);
 
+/// Сколько экземпляров [`JSEngine`] живо. Движок гасится только когда не
+/// осталось ни одного: иначе Servo (или другой потребитель) погасил бы его
+/// под чужим контекстом.
+static ENGINE_INSTANCES: AtomicUsize = AtomicUsize::new(0);
+
+/// Общий счётчик хендлов на все экземпляры: `can_shutdown` обязан учитывать
+/// хендлы, выданные любым из них.
+static HANDLE_COUNTER: OnceLock<Arc<AtomicU32>> = OnceLock::new();
+
+fn shared_handle_counter() -> Arc<AtomicU32> {
+    HANDLE_COUNTER
+        .get_or_init(|| Arc::new(AtomicU32::new(0)))
+        .clone()
+}
+
 #[derive(Debug)]
 pub enum JSEngineError {
     AlreadyInitialized,
@@ -200,10 +215,21 @@ impl Drop for JSEngineHandle {
 
 impl JSEngine {
     /// Initialize the JS engine to prepare for creating new JS runtimes.
+    ///
+    /// Идемпотентно: если движок уже поднят другим потребителем (Servo,
+    /// встроенный JS-рантайм), возвращается ещё один экземпляр с общим
+    /// счётчиком хендлов вместо `AlreadyInitialized` — иначе второй
+    /// потребитель паникует на `.unwrap()`.
     pub fn init() -> Result<JSEngine, JSEngineError> {
         let mut state = ENGINE_STATE.lock().unwrap();
         match *state {
-            EngineState::Initialized => return Err(JSEngineError::AlreadyInitialized),
+            EngineState::Initialized => {
+                ENGINE_INSTANCES.fetch_add(1, Ordering::SeqCst);
+                return Ok(JSEngine {
+                    outstanding_handles: shared_handle_counter(),
+                    marker: PhantomData,
+                });
+            }
             EngineState::InitFailed => return Err(JSEngineError::InitFailed),
             EngineState::ShutDown => return Err(JSEngineError::AlreadyShutDown),
             EngineState::Uninitialized => (),
@@ -213,8 +239,9 @@ impl JSEngine {
             Err(JSEngineError::InitFailed)
         } else {
             *state = EngineState::Initialized;
+            ENGINE_INSTANCES.fetch_add(1, Ordering::SeqCst);
             Ok(JSEngine {
-                outstanding_handles: Arc::new(AtomicU32::new(0)),
+                outstanding_handles: shared_handle_counter(),
                 marker: PhantomData,
             })
         }
@@ -235,6 +262,10 @@ impl JSEngine {
 /// any new ones from being created.
 impl Drop for JSEngine {
     fn drop(&mut self) {
+        // Пока жив хотя бы один экземпляр, движок не гасим.
+        if ENGINE_INSTANCES.fetch_sub(1, Ordering::SeqCst) != 1 {
+            return;
+        }
         let mut state = ENGINE_STATE.lock().unwrap();
         if *state == EngineState::Initialized {
             assert_eq!(
